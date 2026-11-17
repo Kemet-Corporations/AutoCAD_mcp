@@ -78,9 +78,9 @@ internal static partial class Program
 
         return new IMcpClientAdapter[]
         {
-            new GenericMcpServersJsonAdapter("claude-desktop", "Claude Desktop",
-                Path.Combine(ClaudeDesktopRoot(appData), "claude_desktop_config.json"),
-                ClaudeDesktopRoot(appData)),
+            new ClaudeDesktopJsonAdapter(
+                ClaudeDesktopDirs(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), appData),
+                appData),
             new ClaudeCodeCliAdapter(),
             new CodexTomlAdapter(Path.Combine(userProfile, ".codex", "config.toml"), Path.Combine(userProfile, ".codex")),
             new GenericMcpServersJsonAdapter("cursor", "Cursor",

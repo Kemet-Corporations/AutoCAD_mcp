@@ -50,7 +50,7 @@ internal static partial class Program
                 : new DetectionResult("missing", DisplayName + " config not found. It will be created when configuring.", ConfigPath);
         }
 
-        public ConfigureResult Configure(string mcpServerPath, bool dryRun, bool createMissing)
+        public virtual ConfigureResult Configure(string mcpServerPath, bool dryRun, bool createMissing)
         {
             if (!Directory.Exists(ClientRootPath) && !createMissing)
                 return new ConfigureResult("skipped",
@@ -65,7 +65,7 @@ internal static partial class Program
             return new ConfigureResult("configured", $"{DisplayName} now has MCP server '{ServerName}'.", backupPath);
         }
 
-        public ConfigureResult Remove(bool dryRun)
+        public virtual ConfigureResult Remove(bool dryRun)
         {
             if (!File.Exists(ConfigPath))
                 return new ConfigureResult("skipped", $"{DisplayName} config was not found.");
@@ -264,30 +264,191 @@ internal static partial class Program
         return new GenericMcpServersJsonAdapter("antigravity", "Antigravity", Path.Combine(root, "mcp_config.json"), root);
     }
 
+    internal const string ClaudeDesktopConfigName = "claude_desktop_config.json";
+
     /// <summary>
-    /// Claude Desktop's settings folder. The Microsoft Store (MSIX) version keeps a private copy of
-    /// %APPDATA%\Claude under %LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude and reads that
-    /// one first, so an entry written to %APPDATA%\Claude is never seen. When that folder exists it is
-    /// used (the most recently written one if there are several); otherwise %APPDATA%\Claude.
+    /// KEMET: every Claude Desktop settings folder on this PC, the one Claude most likely reads first.
+    /// Claude Desktop keeps its config in a different folder depending on how and when it was installed:
+    ///   1. Microsoft Store, new builds (Nov 2026): %LOCALAPPDATA%\Claude-Data\claude_&lt;id&gt;
+    ///   2. Regular installer:                       %APPDATA%\Claude
+    ///   3. Microsoft Store, older builds:           %LOCALAPPDATA%\Packages\Claude_&lt;id&gt;\LocalCache\Roaming\Claude
+    /// An update to a new Store build leaves folder 3 behind. The configurator used to pick folder 3
+    /// over everything, so on those PCs it wrote a file Claude no longer read while --status said
+    /// "connected" (found by the Revit MCP on Nov 16, 2026; same fix as Kemet-Revit-Addons PR #40).
+    /// Within 1 and within 3, the folder whose config was written last comes first. Only folders that
+    /// exist are listed; none means Claude Desktop is not installed.
     /// </summary>
-    internal static string ClaudeDesktopRoot(string appData)
+    internal static List<string> ClaudeDesktopDirs(string localAppData, string appData)
     {
-        var standard = Path.Combine(appData, "Claude");
+        var dirs = new List<string>();
+        void Add(string dir)
+        {
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir) &&
+                !dirs.Contains(dir, StringComparer.OrdinalIgnoreCase))
+                dirs.Add(dir);
+        }
+
         try
         {
-            var packages = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages");
-            if (!Directory.Exists(packages))
-                return standard;
-            var store = Directory.EnumerateDirectories(packages, "Claude_*")
-                .Select(package => Path.Combine(package, "LocalCache", "Roaming", "Claude"))
-                .Where(Directory.Exists)
-                .OrderByDescending(Directory.GetLastWriteTimeUtc)
-                .FirstOrDefault();
-            return store ?? standard;
+            var data = Path.Combine(localAppData ?? "", "Claude-Data");
+            if (Directory.Exists(data))
+                foreach (var dir in Directory.GetDirectories(data, "claude_*").OrderByDescending(ClaudeDirLastUsed))
+                    Add(dir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+
+        if (!string.IsNullOrEmpty(appData))
+            Add(Path.Combine(appData, "Claude"));
+
+        try
+        {
+            var packages = Path.Combine(localAppData ?? "", "Packages");
+            if (Directory.Exists(packages))
+                foreach (var package in Directory.GetDirectories(packages, "Claude_*").OrderByDescending(ClaudeDirLastUsed))
+                    Add(Path.Combine(package, "LocalCache", "Roaming", "Claude"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+
+        return dirs;
+    }
+
+    private static DateTime ClaudeDirLastUsed(string dir)
+    {
+        try
+        {
+            // For an old Store package the config sits deeper, under LocalCache\Roaming\Claude.
+            foreach (var candidate in new[]
+                     {
+                         Path.Combine(dir, ClaudeDesktopConfigName),
+                         Path.Combine(dir, "LocalCache", "Roaming", "Claude", ClaudeDesktopConfigName),
+                     })
+                if (File.Exists(candidate))
+                    return File.GetLastWriteTimeUtc(candidate);
+            return Directory.GetLastWriteTimeUtc(dir);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return standard;
+            return DateTime.MinValue;
+        }
+    }
+
+    /// <summary>
+    /// KEMET: Claude Desktop. State and the main write use the first folder of ClaudeDesktopDirs (the one
+    /// Claude most likely reads); Connect and Disconnect also update every other folder that exists, best
+    /// effort, so whichever one this Claude build reads has the entry. Only "mcpServers.autocad-mcp" is
+    /// touched: the new Store file also holds Claude's own "preferences" and "coworkUserFilesPath".
+    /// </summary>
+    internal sealed class ClaudeDesktopJsonAdapter : FileAdapter
+    {
+        private readonly IReadOnlyList<string> _dirs;
+
+        public ClaudeDesktopJsonAdapter(IReadOnlyList<string> dirs, string appData)
+            : base("claude-desktop", "Claude Desktop",
+                Path.Combine(dirs.Count > 0 ? dirs[0] : Path.Combine(appData, "Claude"), ClaudeDesktopConfigName),
+                dirs.Count > 0 ? dirs[0] : Path.Combine(appData, "Claude"))
+        {
+            _dirs = dirs;
+        }
+
+        internal override bool ClientInstalled => _dirs.Count > 0;
+
+        protected override void ConfigureFile(string mcpServerPath) => AddEntry(ConfigPath, mcpServerPath);
+
+        protected override bool RemoveFileEntry() => RemoveEntry(ConfigPath);
+
+        private static void AddEntry(string config, string mcpServerPath)
+        {
+            var root = ReadJsonObject(config);
+            var server = EnsureObject(EnsureObject(root, "mcpServers"), ServerName);
+            server["command"] = mcpServerPath;
+            server["args"] = new JsonArray();
+            WriteJson(config, root);
+        }
+
+        private static bool RemoveEntry(string config)
+        {
+            var root = ReadJsonObject(config);
+            if (root["mcpServers"] is not JsonObject servers || !servers.Remove(ServerName))
+                return false;
+            WriteJson(config, root);
+            return true;
+        }
+
+        private IEnumerable<string> ExtraConfigs =>
+            _dirs.Skip(1).Select(dir => Path.Combine(dir, ClaudeDesktopConfigName));
+
+        public override ConfigureResult Configure(string mcpServerPath, bool dryRun, bool createMissing)
+        {
+            var main = base.Configure(mcpServerPath, dryRun, createMissing);
+            if (main.Status != "configured")
+                return main;
+
+            Verify(ConfigPath, expectEntry: true);
+            var also = new List<string>();
+            foreach (var config in ExtraConfigs)
+            {
+                try
+                {
+                    BackupIfExists(config);
+                    AddEntry(config, mcpServerPath);
+                    Verify(config, expectEntry: true);
+                    also.Add(config);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"warning: could not also update {config}: {ex.Message}");
+                }
+            }
+            return main with { Detail = main.Detail + AlsoText(also) + RestartText };
+        }
+
+        public override ConfigureResult Remove(bool dryRun)
+        {
+            var main = base.Remove(dryRun);
+            if (dryRun)
+                return main;
+
+            if (main.Status == "removed")
+                Verify(ConfigPath, expectEntry: false);
+            var also = new List<string>();
+            foreach (var config in ExtraConfigs.Where(File.Exists))
+            {
+                try
+                {
+                    var root = ReadJsonObject(config);
+                    if (root["mcpServers"] is not JsonObject servers || !servers.ContainsKey(ServerName))
+                        continue;
+                    BackupIfExists(config);
+                    RemoveEntry(config);
+                    Verify(config, expectEntry: false);
+                    also.Add(config);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"warning: could not also update {config}: {ex.Message}");
+                }
+            }
+
+            // An entry left only in an older folder still counts: Disconnect must clear it.
+            if (main.Status != "removed" && also.Count > 0)
+                return new ConfigureResult("removed",
+                    $"{DisplayName} no longer has MCP server '{ServerName}'." + AlsoText(also) + RestartText, main.BackupPath);
+            return main.Status == "removed" ? main with { Detail = main.Detail + AlsoText(also) + RestartText } : main;
+        }
+
+        private const string RestartText =
+            " Quit Claude Desktop from the tray icon (closing the window is not enough), then open a new chat.";
+
+        private static string AlsoText(List<string> configs) =>
+            configs.Count == 0 ? "" : " Also updated: " + string.Join(", ", configs) + ".";
+
+        /// <summary>Re-reads the file: it must parse, and hold (or not hold) our entry.</summary>
+        private static void Verify(string config, bool expectEntry)
+        {
+            var root = ReadJsonObject(config);
+            var has = root["mcpServers"] is JsonObject servers && servers.ContainsKey(ServerName);
+            if (has != expectEntry)
+                throw new InvalidDataException($"{config} was written but does not read back as expected.");
         }
     }
 

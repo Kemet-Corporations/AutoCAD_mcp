@@ -22,6 +22,7 @@ namespace AutoCADMCPPlugin.Core
     ///
     /// KEMET: the TCP server starts automatically when the plugin loads. The
     /// HTTP listener is opt-in: set <c>AUTOCAD_MCP_HTTP_PORT</c> to enable it.
+    /// KEMET: neither starts where the Kemet Domain Lock does not allow it (<see cref="KemetAccess"/>).
     /// </summary>
     public class Plugin : IExtensionApplication
     {
@@ -116,6 +117,13 @@ namespace AutoCADMCPPlugin.Core
 
         private static void StartServers(Editor ed)
         {
+            // KEMET: Kemet PCs only (Kemet domain account or a valid unlock key). Not allowed = no bridge.
+            if (!KemetAccess.ToolsEnabled)
+            {
+                ed?.WriteMessage("\n[MCP] Not started: " + KemetAccess.LockedText);
+                return;
+            }
+
             lock (_lock)
             {
                 if (_socketServer != null && _socketServer.IsRunning)
